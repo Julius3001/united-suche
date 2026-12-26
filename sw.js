@@ -1,5 +1,5 @@
 // Speichert nur die App selbst für den Offline-Start. Notizen liegen in IndexedDB.
-const V = 'united-suche-3';
+const V = 'united-suche-4';
 const FILES = ['./', 'index.html', 'style.css', 'lib.js', 'app.js', 'ask.js', 'pdf.min.js', 'pdf.worker.min.js', 'manifest.webmanifest', 'icon.png',
   'roboto-mono-latin.woff2', 'roboto-mono-latin-ext.woff2', 'roboto-mono-greek.woff2'];
 self.addEventListener('install', e => { self.skipWaiting(); e.waitUntil(caches.open(V).then(c => c.addAll(FILES.map(f => new Request(f, { cache: 'reload' }))))); });

@@ -14,8 +14,11 @@ const nfc = s => s.normalize('NFC');
 let db;
 const req = r => new Promise((ok, no) => { r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
 function openDB() {
-  const r = indexedDB.open('united-suche', 1);
-  r.onupgradeneeded = () => {
+  const r = indexedDB.open('united-suche', 2);
+  r.onblocked = () => status('Schliess andere Fenster mit dieser App, damit sie sich aktualisieren kann.');
+  r.onupgradeneeded = e => {
+    r.result.createObjectStore('thumbs', { keyPath: 'key' });
+    if (e.oldVersion) return;
     r.result.createObjectStore('notes', { keyPath: 'key' });
     r.result.createObjectStore('files', { keyPath: 'key' });
     r.result.createObjectStore('outbox', { keyPath: 'id' });
@@ -282,6 +285,10 @@ function highlight(text, terms) {
 function snippet(n, terms) {
   let at = -1;
   for (const t of terms) { at = n.fBody.indexOf(t); if (at >= 0) break; }
+  if (at < 0 || !terms.length) { // nichts zum Hervorheben: Text ohne eingebettete Dateinamen
+    const t = n.body.slice(0, 1500).replace(/!\[\[[^\]]*\]\]|!\[[^\]]*\]\([^)]*\)/g, ' ').replace(/!?\[\[([^\]|]*\|)?|\]\]|\[!\w+\]|==|[*_`>#|]+/g, ' ').replace(/\s+/g, ' ').trim();
+    return esc(t.slice(0, 160));
+  }
   const s = Math.max(0, at - 50);
   const raw = n.body.slice(s, s + 170).replace(/!?\[\[([^\]|]*\|)?|\]\]|\[!\w+\]|==|[*_`>#|]+/g, ' ').replace(/\s+/g, ' ').trim();
   return raw ? (s ? '… ' : '') + highlight(raw, terms) : '';
@@ -291,7 +298,9 @@ const ymd = d => d ? new Date(d).toLocaleDateString('de-CH', { year: '2-digit', 
 const noteHref = n => '#/note/' + encodeURIComponent(n.key);
 function hitHTML(n, terms) {
   const dir = n.rel.split('/').slice(0, -1).join('/');
-  return `<a class="hit" href="${noteHref(n)}"><time>${ymd(n.mod)}</time><b>${highlight(n.title, terms)}</b><span>${snippet(n, terms)}</span><small>${esc(dir || 'Oberste Ebene')}</small></a>`;
+  const em = embeds(n), pic = em.find(f => THUMB.test(f.name) || /\.pdf$/i.test(f.name));
+  const count = em.length > 1 ? ` · ${em.length} ${em.every(f => IMG.test(f.name)) ? 'Bilder' : 'Dateien'}` : '';
+  return `<a class="hit" href="${noteHref(n)}"><time>${ymd(n.mod)}</time>${pic ? `<i class="thumb" data-thumb="${esc(pic.key)}"></i>` : ''}<b>${highlight(n.title, terms)}</b><span>${snippet(n, terms)}</span><small>${esc(dir || 'Oberste Ebene')}${count}</small></a>`;
 }
 function renderSearch() {
   const tops = [...new Set([...notes.values()].filter(n => n.rel.includes('/')).map(n => n.rel.split('/')[0]))].sort();
@@ -302,6 +311,129 @@ function renderSearch() {
     : q.trim() || folder ? `${hits.length} ${hits.length === 1 ? 'Notiz' : 'Notizen'}` : `${notes.size} Notizen, zuletzt geändert`;
   $('results').innerHTML = hits.slice(0, limit).map(n => hitHTML(n, terms)).join('');
   $('more').hidden = hits.length <= limit;
+  watchThumbs($('results'));
+}
+
+/* ---------- Vorschaubilder ---------- */
+const THUMB = /\.(jpe?g|png|tiff?|gif|webp|bmp)$/i;  // Formate, die Dropbox verkleinert
+const PDF_MAX = 6e6;                                  // grössere PDFs nicht nur für eine Vorschau laden
+let pdfThumbs = true;
+const thumbURL = new Map(), thumbNone = new Set();
+function embeds(n) {
+  const out = [];
+  for (const m of n.body.matchAll(/!\[\[([^\]|#\n]+)|!\[[^\]\n]*\]\(([^)\s]+)/g)) {
+    const f = findFile(m[1] ? m[1].trim() : safeDecode(m[2])); if (f) out.push(f);
+    if (out.length > 99) break;
+  }
+  return out;
+}
+async function pruneThumbs() {
+  try { if (await req(db.transaction('thumbs').objectStore('thumbs').count()) > 4000) await tx(['thumbs'], s => s.clear()); } catch {}
+}
+const thumbQueue = { img: new Set(), pdf: new Set() }; let imgTimer, pdfBusy = 0;
+const shownThumbs = key => [...document.querySelectorAll('[data-thumb]')].filter(e => e.dataset.thumb === key);
+function paintThumb(key) { const u = thumbURL.get(key); if (u) shownThumbs(key).forEach(e => { e.style.backgroundImage = `url("${u}")`; }); }
+async function keepThumb(f, buf) {
+  thumbURL.set(f.key, URL.createObjectURL(new Blob([buf], { type: 'image/jpeg' }))); paintThumb(f.key);
+  if (thumbURL.size > 500) { const [k, u] = thumbURL.entries().next().value; if (!shownThumbs(k).length) { URL.revokeObjectURL(u); thumbURL.delete(k); } }
+  await tx(['thumbs'], s => s.put({ key: f.key, size: f.size, buf })).catch(() => {});
+}
+const thumbSeen = new IntersectionObserver(es => es.forEach(async e => {
+  if (!e.isIntersecting) { if (e.target.isConnected) thumbQueue.pdf.delete(e.target.dataset.thumb); return; }
+  const key = e.target.dataset.thumb, f = files.get(key);
+  if (thumbURL.has(key)) return paintThumb(key);
+  if (!f || thumbNone.has(key)) return;
+  const hit = await req(db.transaction('thumbs').objectStore('thumbs').get(key)).catch(() => null);
+  if (hit && hit.size === f.size) { if (!thumbURL.has(key)) thumbURL.set(key, URL.createObjectURL(new Blob([hit.buf], { type: 'image/jpeg' }))); return paintThumb(key); }
+  if (!auth) return;
+  if (THUMB.test(f.name)) { if (f.size < 19e6) { thumbQueue.img.add(key); clearTimeout(imgTimer); imgTimer = setTimeout(imgThumbs, 120); } }
+  else if (pdfThumbs && f.size < PDF_MAX) { thumbQueue.pdf.add(key); setTimeout(pdfThumb, 400); } // kurz warten, falls nur vorbeigescrollt
+}), { rootMargin: '150px' });
+function watchThumbs(el) { thumbSeen.disconnect(); thumbQueue.pdf.clear(); el.querySelectorAll('[data-thumb]').forEach(x => { paintThumb(x.dataset.thumb); thumbSeen.observe(x); }); }
+async function imgThumbs() {
+  const keys = [...thumbQueue.img].slice(0, 25); keys.forEach(k => thumbQueue.img.delete(k));
+  if (!keys.length) return;
+  if (thumbQueue.img.size) setTimeout(imgThumbs, 50);
+  try {
+    const r = await (await call(CONTENT + 'files/get_thumbnail_batch', () => ({ headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ entries: keys.map(path => ({ path, format: 'jpeg', size: 'w256h256', mode: 'fitone_bestfit' })) }) }))).json();
+    r.entries.forEach((x, i) => {
+      if (x['.tag'] === 'success' && files.has(keys[i])) keepThumb(files.get(keys[i]), Uint8Array.from(atob(x.thumbnail), c => c.charCodeAt(0)).buffer);
+      else thumbNone.add(keys[i]);
+    });
+  } catch {} // ohne Netz bleibt das Feld leer
+}
+async function pdfThumb() {
+  if (pdfBusy >= 2) return;
+  const key = thumbQueue.pdf.values().next().value; if (!key) return;
+  thumbQueue.pdf.delete(key); pdfBusy++;
+  try {
+    const f = files.get(key), lib = await loadPdf();
+    const doc = await lib.getDocument({ data: await (await content('files/download', { path: key })).arrayBuffer(), isEvalSupported: false }).promise;
+    try {
+      const pg = await doc.getPage(1), v1 = pg.getViewport({ scale: 1 }), vp = pg.getViewport({ scale: 256 / Math.min(v1.width, v1.height) });
+      const c = document.createElement('canvas'); c.width = Math.min(vp.width, 600); c.height = Math.min(vp.height, 600);
+      await pg.render({ canvasContext: c.getContext('2d'), viewport: vp }).promise;
+      const b = await new Promise(ok => c.toBlob(ok, 'image/jpeg', .75)); c.width = 0;
+      await keepThumb(f, await b.arrayBuffer());
+    } finally { doc.destroy(); }
+  } catch (e) { if (!(e instanceof TypeError)) thumbNone.add(key); }
+  finally { pdfBusy--; pdfThumb(); }
+}
+
+/* ---------- Grossansicht ---------- */
+let viewer = null;
+function openViewer(f, small, load) { // load liefert { url, blob }
+  const el = document.createElement('div'); el.id = 'viewer'; el.setAttribute('role', 'dialog'); el.setAttribute('aria-modal', 'true'); el.setAttribute('aria-label', f.name);
+  el.innerHTML = `<header><button class="v-x">Schliessen</button><button class="v-share" disabled>Teilen</button></header><div class="v-stage"><img alt="${esc(f.name)}" draggable="false"></div><p role="status">Original wird geladen (${mb(f.size)})</p>`;
+  const stage = el.querySelector('.v-stage'), img = el.querySelector('img'), note = el.querySelector('p'), share = el.querySelector('.v-share');
+  if (small) img.src = small;
+  let s = 1, x = 0, y = 0, tap = 0; const pts = new Map();
+  const put = () => {
+    s = Math.min(12, Math.max(1, s));
+    const mx = Math.max(0, (img.offsetWidth * s - stage.clientWidth) / 2), my = Math.max(0, (img.offsetHeight * s - stage.clientHeight) / 2);
+    x = Math.min(mx, Math.max(-mx, x)); y = Math.min(my, Math.max(-my, y));
+    img.style.transform = `translate(${x}px,${y}px) scale(${s})`;
+  };
+  const zoom = (to, cx, cy) => { const r = stage.getBoundingClientRect(), px = cx - r.left - r.width / 2, py = cy - r.top - r.height / 2, k = Math.min(12, Math.max(1, to)) / s; x = px - (px - x) * k; y = py - (py - y) * k; s *= k; put(); };
+  stage.onpointerdown = e => { stage.setPointerCapture(e.pointerId); pts.set(e.pointerId, [e.clientX, e.clientY]);
+    if (pts.size === 1) { const now = Date.now(); if (now - tap < 300) { zoom(s > 1.1 ? 1 : 3, e.clientX, e.clientY); tap = 0; } else tap = now; } else tap = 0; };
+  stage.onpointermove = e => {
+    const old = pts.get(e.pointerId); if (!old) return;
+    const other = [...pts].find(([id]) => id !== e.pointerId)?.[1], now = [e.clientX, e.clientY];
+    if (Math.hypot(now[0] - old[0], now[1] - old[1]) > 6) tap = 0;
+    if (other) { const d = p => Math.hypot(p[0] - other[0], p[1] - other[1]) || 1; x += (now[0] - old[0]) / 2; y += (now[1] - old[1]) / 2; zoom(s * d(now) / d(old), (now[0] + other[0]) / 2, (now[1] + other[1]) / 2); }
+    else { x += now[0] - old[0]; y += now[1] - old[1]; put(); }
+    pts.set(e.pointerId, now);
+  };
+  stage.onpointerup = stage.onpointercancel = e => pts.delete(e.pointerId);
+  stage.onwheel = e => { e.preventDefault(); zoom(s * Math.exp(-e.deltaY / 300), e.clientX, e.clientY); };
+  el.querySelector('.v-x').onclick = () => history.back();
+  const from = document.activeElement; let gone = false, url;
+  viewer = { close() { gone = true; if (url) URL.revokeObjectURL(url); el.remove(); viewer = null; document.body.classList.remove('locked'); from?.focus?.({ preventScroll: true }); } };
+  document.body.append(el); document.body.classList.add('locked'); history.pushState({ viewer: 1 }, ''); el.querySelector('.v-x').focus();
+  const get = async () => {
+    try {
+      const r = await load(); if (gone) return;
+      url = URL.createObjectURL(r.view); const big = new Image(); big.src = url; await big.decode().catch(() => { throw new Error('Format'); });
+      if (gone) return; img.src = url; note.hidden = true;
+      share.disabled = false; share.onclick = () => shareFile(r.file, f.name);
+    } catch (e) {
+      if (gone) return;
+      note.innerHTML = `${e instanceof TypeError ? 'Keine Verbindung zu Dropbox.' : 'Das Original lässt sich hier nicht anzeigen.'} <button>Erneut laden</button>`;
+      note.querySelector('button').onclick = () => { note.textContent = 'Original wird geladen'; get(); };
+    }
+  };
+  get();
+}
+addEventListener('popstate', () => viewer?.close());
+const MIME = { pdf: 'application/pdf', jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif', webp: 'image/webp', heic: 'image/heic', tif: 'image/tiff', tiff: 'image/tiff', svg: 'image/svg+xml', mp3: 'audio/mpeg', m4a: 'audio/mp4', wav: 'audio/wav', mp4: 'video/mp4', mov: 'video/quicktime' };
+const typed = (b, name) => new Blob([b], { type: MIME[name.split('.').pop().toLowerCase()] || 'application/octet-stream' });
+const original = async f => typed(await (await content('files/download', { path: f.key })).blob(), f.name);
+async function shareFile(blob, name) {
+  const file = new File([blob], name, { type: blob.type });
+  if (navigator.canShare?.({ files: [file] })) { await navigator.share({ files: [file] }).catch(() => {}); return; }
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 60000);
 }
 
 /* ---------- Tags ---------- */
@@ -415,35 +547,38 @@ const loadPdf = () => pdfLib ||= new Promise((ok, no) => {
   s.onerror = () => { pdfLib = null; no(new Error('PDF-Anzeige nicht geladen')); };
   document.head.append(s);
 });
+const action = (text, fn) => { const b = document.createElement('button'); b.className = 'link'; b.textContent = text; b.onclick = fn; return b; };
+function tappable(el, fn) { el.tabIndex = 0; el.setAttribute('role', 'button'); el.onclick = fn; el.onkeydown = e => { if (e.key === 'Enter') fn(); }; }
 async function showFile(box, force) {
   const f = files.get(box.dataset.file), p = box.querySelector('.cap');
   if (!f) return;
-  const isPdf = /\.pdf$/i.test(f.name), label = p.dataset.label ||= p.textContent;
+  const isPdf = /\.pdf$/i.test(f.name), isImg = IMG.test(f.name), label = p.dataset.label ||= p.textContent;
+  if (!force && ((isPdf && f.size > 15e6) || (!isPdf && !isImg))) {
+    p.textContent = `${label} (${mb(f.size)}) `; p.append(action('Laden', () => showFile(box, true))); return;
+  }
   try {
-    if ((IMG.test(f.name) || isPdf) && f.size > 15e6 && !force && !/\.(jpe?g|png|tiff?|webp|heic)$/i.test(f.name)) {
-      p.textContent = `${label} (${mb(f.size)}) `;
-      const b = document.createElement('button'); b.className = 'btn'; b.textContent = 'Laden';
-      b.onclick = () => { b.remove(); showFile(box, true); }; p.append(b); return;
-    }
     p.textContent = label + ' wird geladen';
-    if (IMG.test(f.name)) {
+    if (isImg) {
       let r;
-      if (f.size < 19e6 && !/\.svg$/i.test(f.name)) r = await content('files/get_thumbnail_v2', { resource: { '.tag': 'path', path: f.key }, format: 'jpeg', size: 'w1024h768', mode: 'fitone_bestfit' }).catch(e => { if (e.code !== 'conflict') throw e; });
-      r ||= await content('files/download', { path: f.key });
-      let b = await r.blob(); if (/\.svg$/i.test(f.name)) b = new Blob([b], { type: 'image/svg+xml' });
+      if (f.size < 19e6 && THUMB.test(f.name)) r = await content('files/get_thumbnail_v2', { resource: { '.tag': 'path', path: f.key }, format: 'jpeg', size: 'w1024h768', mode: 'fitone_bestfit' }).catch(e => { if (e.code !== 'conflict') throw e; });
+      const b = r ? await r.blob() : await original(f);
       const img = new Image(); img.alt = label; img.src = blobURL(b); box.prepend(img);
+      const open = () => openViewer(f, img.src, async () => { const o = await original(f); return { view: o, file: o }; });
+      tappable(img, open); p.textContent = label + ' '; p.append(action('Original ansehen', open));
     } else if (isPdf) {
-      const lib = await loadPdf();
-      const data = await (await content('files/download', { path: f.key })).arrayBuffer();
-      const doc = await lib.getDocument({ data, isEvalSupported: false }).promise;
+      const lib = await loadPdf(), file = await original(f);
+      const doc = await lib.getDocument({ data: await file.arrayBuffer(), isEvalSupported: false }).promise;
+      const draw = async (no, width) => {
+        const pg = await doc.getPage(no), v1 = pg.getViewport({ scale: 1 }), vp = pg.getViewport({ scale: Math.min(width / v1.width, Math.sqrt(14e6 / (v1.width * v1.height))) });
+        const c = document.createElement('canvas'); c.width = vp.width; c.height = vp.height;
+        await pg.render({ canvasContext: c.getContext('2d'), viewport: vp }).promise; return c;
+      };
+      const open = no => openViewer(f, null, async () => { const c = await draw(no, 3400), view = await new Promise(ok => c.toBlob(ok, 'image/jpeg', .9)); c.width = 0; return { view, file }; });
       let next = 1;
       const pages = async count => {
         for (const end = Math.min(next + count - 1, doc.numPages); next <= end; next++) {
-          const pg = await doc.getPage(next), v1 = pg.getViewport({ scale: 1 });
-          const vp = pg.getViewport({ scale: Math.min(1600, (box.clientWidth || 360) * Math.min(3, devicePixelRatio || 2)) / v1.width });
-          const c = document.createElement('canvas'); c.width = vp.width; c.height = vp.height;
-          c.setAttribute('role', 'img'); c.setAttribute('aria-label', `${label}, Seite ${next}`);
-          box.insertBefore(c, p); await pg.render({ canvasContext: c.getContext('2d'), viewport: vp }).promise;
+          const no = next, c = await draw(no, Math.min(1600, (box.clientWidth || 360) * Math.min(3, devicePixelRatio || 2)));
+          c.setAttribute('aria-label', `${label}, Seite ${no} vergrössern`); tappable(c, () => open(no)); box.insertBefore(c, p);
         }
       };
       await pages(5);
@@ -452,14 +587,15 @@ async function showFile(box, force) {
         b.onclick = async () => { b.disabled = true; await pages(5); b.disabled = false; if (next > doc.numPages) b.remove(); };
         box.insertBefore(b, p);
       }
+      p.textContent = label + ' '; p.append(action('Vergrössern', () => open(1)), ' ', action('Teilen', () => shareFile(file, f.name)));
+    } else {
+      const file = await original(f), kind = file.type.split('/')[0];
+      if (kind === 'audio' || kind === 'video') { const m = document.createElement(kind); m.controls = true; m.playsInline = true; m.src = blobURL(file); box.prepend(m); }
+      p.textContent = label + ' '; p.append(action('Teilen', () => shareFile(file, f.name)));
     }
-    p.textContent = label + ' ';
-    const l = await rpc('files/get_temporary_link', { path: f.key });
-    const a = document.createElement('a'); a.href = l.link; a.target = '_blank'; a.rel = 'noopener noreferrer'; a.textContent = 'Original öffnen'; p.append(a);
   } catch (e) {
     p.textContent = label + (e instanceof TypeError ? ' (nur mit Internetverbindung) ' : ' (konnte nicht geladen werden) ');
-    const b = document.createElement('button'); b.className = 'btn'; b.textContent = 'Erneut laden';
-    b.onclick = () => { box.querySelectorAll('img,canvas,.wide').forEach(x => x.remove()); showFile(box, true); }; p.append(b);
+    p.append(action('Erneut laden', () => { box.querySelectorAll('img,canvas,audio,video,.wide').forEach(x => x.remove()); showFile(box, true); }));
   }
 }
 
@@ -525,7 +661,8 @@ function renderSetup(msg = '') {
 const cleanRoot = s => '/' + s.trim().replace(/^\/+|\/+$/g, '');
 async function wipe() {
   tagRoot = null;
-  await tx(['notes', 'files', 'meta'], (...s) => s.slice(0, 2).forEach(x => x.clear())); await setMeta('cursor', undefined);
+  await tx(['notes', 'files', 'thumbs'], (...s) => s.forEach(x => x.clear())); await setMeta('cursor', undefined);
+  thumbURL.forEach(u => URL.revokeObjectURL(u)); thumbURL.clear(); thumbNone.clear();
   notes.clear(); files.clear(); indexDirty = true;
 }
 async function renderSettings() {
@@ -535,10 +672,13 @@ async function renderSettings() {
     <p class="meta">${last ? 'Zuletzt vollständig abgeglichen: ' + new Date(last).toLocaleString('de-CH', { dateStyle: 'medium', timeStyle: 'short' }) : 'Noch nie vollständig abgeglichen.'}</p>
     ${syncError ? `<p class="err" role="alert">${esc(syncError)}</p>` : ''}
     <button class="btn primary wide" id="x-sync" ${syncing ? 'disabled' : ''}>Jetzt abgleichen</button>
+    <h2>Vorschaubilder</h2><label class="check"><input id="x-pdf" type="checkbox" ${pdfThumbs ? 'checked' : ''}>Auch für PDF-Skizzen</label>
+    <p class="meta">Dafür lädt die App jedes sichtbare PDF bis 6 MB einmal ganz. Schalte es aus, wenn du mobile Daten sparen willst.</p>
     <h2>Ordner in Dropbox</h2><label>Pfad<input id="x-root" type="text" value="${esc(auth.root)}" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
     <button class="btn wide" id="x-save" ${syncing ? 'disabled' : ''}>Pfad übernehmen und neu laden</button>
     <h2>Dieses Gerät</h2><button class="btn wide" id="x-out" ${syncing ? 'disabled' : ''}>Abmelden und Notizen vom Gerät löschen</button>
     <p class="meta">In Dropbox wird dabei nichts gelöscht.</p>`;
+  $('x-pdf').onchange = e => { pdfThumbs = e.target.checked; setMeta('pdfThumbs', pdfThumbs); };
   $('x-sync').onclick = () => { sync(); renderSettings(); };
   $('x-save').onclick = async () => { auth.root = auth.rootReal = cleanRoot($('x-root').value); await setMeta('auth', auth); await wipe(); sync(); renderSettings(); };
   $('x-out').onclick = async () => {
@@ -589,14 +729,15 @@ $('more').onclick = () => { limit += 50; renderSearch(); };
 $('note').addEventListener('click', e => { if (e.target.closest('.back')) history.length > 1 ? history.back() : location.hash = '#/search'; });
 $('w-save').onclick = saveNote;
 for (const id of ['w-title', 'w-text']) $(id).addEventListener('input', () => { try { localStorage.setItem('united-draft', JSON.stringify([$('w-title').value, $('w-text').value])); } catch {} });
-addEventListener('hashchange', route);
+addEventListener('hashchange', () => { viewer?.close(); route(); });
 addEventListener('online', sync);
 let lastTry = Date.now();
 document.addEventListener('visibilitychange', () => { if (!document.hidden && (syncError || Date.now() - lastTry > 60000)) { lastTry = Date.now(); sync(); } });
 
 (async () => {
   try {
-    db = await openDB();
+    db = await openDB(); db.onversionchange = () => db.close(); status('');
+    pdfThumbs = await getMeta('pdfThumbs') ?? true; pruneThumbs();
     auth = await getMeta('auth') || null; pending = await getMeta('pending') || null; ai = await getMeta('ai') || null;
     const drop = [];
     for (const n of await all('notes')) if (SKIP.test(n.rel)) drop.push(n.key); else notes.set(n.key, prepare(n));
