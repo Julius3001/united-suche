@@ -3,14 +3,14 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; font-src 'self' data:; connect-src 'self' https://api.dropboxapi.com https://content.dropboxapi.com; worker-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; font-src 'self'; connect-src 'self' https://api.dropboxapi.com https://content.dropboxapi.com https://api.anthropic.com; worker-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <meta name="robots" content="noindex">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="UNITED">
-<meta name="theme-color" content="#f6f6f3" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#151614" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0d0d0d" media="(prefers-color-scheme: dark)">
 <title>UNITED</title>
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="icon.png">
@@ -30,7 +30,7 @@
   <button id="more" class="btn wide" hidden>Weitere anzeigen</button>
 </section>
 
-<section id="tags" class="view" hidden><h1>Tags</h1><div id="tagtree"></div></section>
+<section id="tags" class="view" hidden><h1>Tags</h1><header class="bar"><input id="tq" type="search" placeholder="Tags suchen" aria-label="Tags suchen" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="search"></header><p id="tcount" class="meta" role="status"></p><div id="tagtree"></div></section>
 
 <section id="write" class="view" hidden>
   <h1>Neue Notiz</h1>
@@ -41,15 +41,18 @@
   <div id="outbox"></div>
 </section>
 
+<section id="ask" class="view" hidden></section>
+
 <section id="settings" class="view" hidden></section>
 
 <article id="note" class="view" hidden></article>
 
 <div id="sync" role="status" hidden></div>
 <nav id="nav" hidden>
-  <a href="#/search">Suche</a><a href="#/tags">Tags</a><a href="#/write">Notiz</a><a href="#/settings">Abgleich</a>
+  <a href="#/search">Suche</a><a href="#/ask">Fragen</a><a href="#/tags">Tags</a><a href="#/write">Notiz</a><a href="#/settings">Abgleich</a>
 </nav>
 <script src="lib.js"></script>
+<script src="ask.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

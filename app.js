@@ -4,6 +4,7 @@ const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const DEFAULT_ROOT = '/0001_Obsidian/UNITED';
+const SKIP = /^_tag-audit\//i; // Sicherungskopien, wären sonst doppelt in der Suche
 
 // Kleinschreibung ohne Akzente, gleiche Länge wie das Original (für die Fundstellen)
 const fold = s => s.toLowerCase().replace(/[\u00c0-\u024f\u0370-\u03ff\u1f00-\u1fff]/g, c => c === 'ς' ? 'σ' : c.normalize('NFD')[0]);
@@ -103,7 +104,7 @@ function prepare(n) {
   n.front = p.front; n.body = nfc(p.body);
   const t = new Set(frontTags(p.front));
   for (const m of n.body.replace(/```[\s\S]*?```|`[^`\n]*`/g, ' ').matchAll(/(?:^|[\s(])#([\p{L}\p{N}_/-]*[\p{L}_][\p{L}\p{N}_/-]*)/gu)) t.add(cleanTag(m[1]));
-  n.tags = [...t];
+  n.tags = [...t].filter(x => /[^\d\/_-]/.test(x)); // wie Obsidian: reine Zahlen sind keine Tags
   n.fTitle = fold(n.title); n.fTags = n.tags.map(fold); n.fBody = fold(n.body); n.fRel = fold(n.rel);
   return n;
 }
@@ -133,7 +134,7 @@ async function takeEntries(entries, seen) {
     }
     if (e['.tag'] !== 'file') continue;
     const rel = nfc(e.path_display.slice(root));
-    if (rel.split('/').some(p => p.startsWith('.'))) continue;
+    if (SKIP.test(rel) || rel.split('/').some(p => p.startsWith('.'))) continue;
     seen?.add(key);
     if (/\.md$/i.test(e.name)) {
       const old = notes.get(key);
@@ -174,7 +175,7 @@ async function listChanges() {
     // Beim ersten Durchgang den Cursor erst am Ende merken, damit nichts Gelöschtes stehen bleibt
     if (!seen) await setMeta('cursor', cursor);
     if (!res.has_more) break;
-    status(`Dateiliste laden: ${notes.size} Notizen gefunden`);
+    status(`Dateiliste laden: ${notes.size} Notizen, ${files.size} andere Dateien`);
     res = null;
   }
   if (seen) {
@@ -286,10 +287,11 @@ function snippet(n, terms) {
   return raw ? (s ? '… ' : '') + highlight(raw, terms) : '';
 }
 const day = d => d ? new Date(d).toLocaleDateString('de-CH', { day: '2-digit', month: '2-digit', year: 'numeric' }) : '';
+const ymd = d => d ? new Date(d).toLocaleDateString('de-CH', { year: '2-digit', month: '2-digit', day: '2-digit' }).split('.').reverse().join('') : '';
 const noteHref = n => '#/note/' + encodeURIComponent(n.key);
 function hitHTML(n, terms) {
   const dir = n.rel.split('/').slice(0, -1).join('/');
-  return `<a class="hit" href="${noteHref(n)}"><b>${highlight(n.title, terms)}</b><span>${snippet(n, terms)}</span><small>${esc(dir || 'Oberste Ebene')} · ${day(n.mod)}</small></a>`;
+  return `<a class="hit" href="${noteHref(n)}"><time>${ymd(n.mod)}</time><b>${highlight(n.title, terms)}</b><span>${snippet(n, terms)}</span><small>${esc(dir || 'Oberste Ebene')}</small></a>`;
 }
 function renderSearch() {
   const tops = [...new Set([...notes.values()].filter(n => n.rel.includes('/')).map(n => n.rel.split('/')[0]))].sort();
@@ -303,7 +305,8 @@ function renderSearch() {
 }
 
 /* ---------- Tags ---------- */
-function renderTags() {
+let tagRoot = null;   // wird nach jedem Abgleich neu gezählt
+function countTags() {
   const root = { kids: new Map() };
   for (const n of notes.values()) {
     const seen = new Set();
@@ -317,11 +320,26 @@ function renderTags() {
       }
     }
   }
-  const draw = node => [...node.kids.values()].sort((a, b) => a.name.localeCompare(b.name, 'de')).map(k => {
-    const link = `<a href="#/search?q=${encodeURIComponent('#' + k.path)}">${esc(k.name)}</a><i>${k.n}</i>`;
-    return k.kids.size ? `<details><summary>${link}</summary>${draw(k)}</details>` : `<div class="leaf">${link}</div>`;
-  }).join('');
-  $('tagtree').innerHTML = draw(root) || '<p class="meta">Noch keine Tags geladen.</p>';
+  return root;
+}
+const tagLink = (k, html) => `<a href="#/search?q=${encodeURIComponent('#' + k.path)}">${html}</a><i>${k.n}</i>`;
+function renderTags() {
+  tagRoot ||= countTags();
+  const words = fold(nfc($('tq').value)).replace(/#/g, ' ').split(/\s+/).filter(Boolean), flat = [];
+  (function walk(node) { for (const k of node.kids.values()) { flat.push(k); walk(k); } })(tagRoot);
+  $('tagtree').classList.toggle('flat', !!words.length);
+  if (words.length) {
+    // Treffer im letzten Glied zuerst, dann nach Häufigkeit
+    const hits = flat.map(k => [k, fold(k.path), fold(k.name)]).filter(([, p]) => words.every(w => p.includes(w)))
+      .sort((a, b) => words.some(w => b[2].includes(w)) - words.some(w => a[2].includes(w)) || b[0].n - a[0].n);
+    $('tcount').textContent = `${hits.length} ${hits.length === 1 ? 'Tag' : 'Tags'}${hits.length > 200 ? ', die ersten 200' : ''}`;
+    $('tagtree').innerHTML = hits.slice(0, 200).map(([k]) => `<div class="leaf">${tagLink(k, highlight(k.path, words))}</div>`).join('');
+    return;
+  }
+  $('tcount').textContent = flat.length ? `${flat.length} Tags` : 'Noch keine Tags geladen.';
+  const draw = node => [...node.kids.values()].sort((a, b) => a.name.localeCompare(b.name, 'de')).map(k =>
+    k.kids.size ? `<details><summary>${tagLink(k, esc(k.name))}</summary>${draw(k)}</details>` : `<div class="leaf">${tagLink(k, esc(k.name))}</div>`).join('');
+  $('tagtree').innerHTML = draw(tagRoot);
 }
 
 /* ---------- Notiz anzeigen ---------- */
@@ -382,7 +400,7 @@ function renderNote(key) {
     ${n.tags.length ? `<div class="chips wrap">${n.tags.map(t => `<a class="chip" href="#/search?q=${encodeURIComponent('#' + t)}">${esc(t)}</a>`).join('')}</div>` : ''}
     ${props ? `<div class="props">${esc(props)}</div>` : ''}
     <div class="body">${n.textRev ? html : '<p class="meta">Der Text wird beim nächsten Abgleich geladen.</p>'}</div>
-    ${back.length ? `<h2>Verweise auf diese Notiz (${back.length})</h2>` + back.slice(0, 100).map(x => `<a class="hit" href="${noteHref(x)}"><b>${esc(x.title)}</b></a>`).join('') : ''}`;
+    ${back.length ? `<h2>Verweise auf diese Notiz (${back.length})</h2>` + back.slice(0, 100).map(x => `<a class="hit" href="${noteHref(x)}"><time>${ymd(x.mod)}</time><b>${esc(x.title)}</b></a>`).join('') : ''}`;
   el.querySelectorAll('.body a[href^="http"]').forEach(a => { a.target = '_blank'; a.rel = 'noopener noreferrer'; });
   el.querySelectorAll('.body input').forEach(i => { i.disabled = true; });
   const seen = new IntersectionObserver(es => es.forEach(e => { if (e.isIntersecting) { seen.unobserve(e.target); showFile(e.target); } }), { rootMargin: '300px' });
@@ -449,7 +467,7 @@ async function showFile(box, force) {
 const pad = x => String(x).padStart(2, '0');
 async function renderOutbox() {
   const o = await all('outbox');
-  $('outbox').innerHTML = o.length ? `<h2>Wartet auf Verbindung (${o.length})</h2>` + o.map(x => `<div class="hit"><b>${esc(x.name)}</b></div>`).join('') : '';
+  $('outbox').innerHTML = o.length ? `<h2>Wartet auf Verbindung (${o.length})</h2>` + o.map(x => `<div class="hit"><time>${ymd(x.id)}</time><b>${esc(x.name)}</b></div>`).join('') : '';
 }
 async function saveNote() {
   const title = $('w-title').value.trim(), text = $('w-text').value;
@@ -506,6 +524,7 @@ function renderSetup(msg = '') {
 }
 const cleanRoot = s => '/' + s.trim().replace(/^\/+|\/+$/g, '');
 async function wipe() {
+  tagRoot = null;
   await tx(['notes', 'files', 'meta'], (...s) => s.slice(0, 2).forEach(x => x.clear())); await setMeta('cursor', undefined);
   notes.clear(); files.clear(); indexDirty = true;
 }
@@ -527,20 +546,22 @@ async function renderSettings() {
     if (!confirm('Abmelden und alle Notizen von diesem Gerät löschen?' + (n ? ` ${n} noch nicht hochgeladene Notizen gehen verloren.` : ''))) return;
     await Promise.race([call(API + 'auth/token/revoke', () => ({})).catch(() => {}), sleep(4000)]);
     await wipe(); await tx(['outbox', 'meta'], (o, m) => { o.clear(); m.clear(); });
-    localStorage.removeItem('united-draft'); auth = null; location.hash = ''; route();
+    localStorage.removeItem('united-draft'); auth = null; ai = null; thread = []; shown = []; location.hash = ''; route();
   };
 }
 
 /* ---------- Navigation ---------- */
-let view = '', searchScroll = 0;
+let view = '', searchScroll = 0, askScroll = 0, tagScroll = 0;
 function route() {
   const [path, qs] = location.hash.slice(2).split('?');
   let v = path.split('/')[0] || 'search';
-  if (!['search', 'tags', 'write', 'settings', 'note'].includes(v)) v = 'search';
+  if (!['search', 'ask', 'tags', 'write', 'settings', 'note'].includes(v)) v = 'search';
   if (!auth) v = 'setup';
   if (view === 'search' && v !== 'search') searchScroll = scrollY;
+  if (view === 'ask' && v !== 'ask') askScroll = scrollY;
+  if (view === 'tags' && v !== 'tags') tagScroll = scrollY;
   const prev = view; view = v;
-  for (const id of ['setup', 'search', 'tags', 'write', 'settings', 'note']) $(id).hidden = id !== v;
+  for (const id of ['setup', 'search', 'ask', 'tags', 'write', 'settings', 'note']) $(id).hidden = id !== v;
   $('nav').hidden = !auth;
   document.querySelectorAll('nav a').forEach(a => a.getAttribute('href') === '#/' + v ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current'));
   if (v === 'setup') renderSetup();
@@ -549,16 +570,19 @@ function route() {
     if (q) { $('q').value = q; folder = ''; limit = 50; searchScroll = 0; history.replaceState(null, '', '#/search'); }
     renderSearch(); scrollTo(0, prev === 'search' ? 0 : searchScroll); return;
   }
-  if (v === 'tags') renderTags();
+  if (v === 'ask') { const d = $('ask-q')?.value; if (!asking) renderAsk(); if (d) $('ask-q').value = d; scrollTo(0, askScroll); return; }
+  if (v === 'tags') { if (prev !== 'tags') renderTags(); scrollTo(0, tagScroll); return; }
   if (v === 'write') renderOutbox();
   if (v === 'settings') renderSettings();
   if (v === 'note') renderNote(safeDecode(path.slice(5)));
   scrollTo(0, 0);
 }
-function refreshViews() { if (view === 'search') renderSearch(); if (view === 'tags') renderTags(); if (view === 'settings') renderSettings(); if (view === 'write') renderOutbox(); }
+function refreshViews() { tagRoot = null; if (view === 'search') renderSearch(); if (view === 'tags') renderTags(); if (view === 'settings') renderSettings(); if (view === 'write') renderOutbox(); }
 
 let timer;
 $('q').addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(() => { limit = 50; renderSearch(); scrollTo(0, 0); }, 120); });
+$('tq').addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(() => { renderTags(); scrollTo(0, 0); }, 120); });
+$('tq').addEventListener('keydown', e => { if (e.key === 'Enter') e.target.blur(); });
 $('q').addEventListener('keydown', e => { if (e.key === 'Enter') e.target.blur(); });
 $('folders').addEventListener('click', e => { const b = e.target.closest('[data-f]'); if (b) { const x = $('folders').scrollLeft; folder = b.dataset.f; limit = 50; renderSearch(); $('folders').scrollLeft = x; } });
 $('more').onclick = () => { limit += 50; renderSearch(); };
@@ -573,8 +597,10 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden && (s
 (async () => {
   try {
     db = await openDB();
-    auth = await getMeta('auth') || null; pending = await getMeta('pending') || null;
-    for (const n of await all('notes')) notes.set(n.key, prepare(n));
+    auth = await getMeta('auth') || null; pending = await getMeta('pending') || null; ai = await getMeta('ai') || null;
+    const drop = [];
+    for (const n of await all('notes')) if (SKIP.test(n.rel)) drop.push(n.key); else notes.set(n.key, prepare(n));
+    if (drop.length) await tx(['notes'], N => drop.forEach(k => N.delete(k)));
     for (const f of await all('files')) files.set(f.key, f);
     try { [$('w-title').value, $('w-text').value] = JSON.parse(localStorage.getItem('united-draft')) || ['', '']; } catch {}
     route(); sync();
