@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; font-src 'self' data:; connect-src 'self' https://api.dropboxapi.com https://content.dropboxapi.com; worker-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="UNITED">
+<meta name="theme-color" content="#f6f6f3" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#151614" media="(prefers-color-scheme: dark)">
+<title>UNITED</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon.png">
+<link rel="icon" href="icon.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main id="setup" class="view" hidden></main>
+
+<section id="search" class="view" hidden>
+  <header class="bar">
+    <input id="q" type="search" placeholder="Suchen" aria-label="Notizen durchsuchen" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="search">
+    <div id="folders" class="chips" role="group" aria-label="Ordner"></div>
+  </header>
+  <p id="count" class="meta" role="status"></p>
+  <div id="results"></div>
+  <button id="more" class="btn wide" hidden>Weitere anzeigen</button>
+</section>
+
+<section id="tags" class="view" hidden><h1>Tags</h1><div id="tagtree"></div></section>
+
+<section id="write" class="view" hidden>
+  <h1>Neue Notiz</h1>
+  <label>Titel<input id="w-title" type="text" autocomplete="off" placeholder="Ohne Titel gilt Datum und Zeit"></label>
+  <label>Text<textarea id="w-text" rows="10"></textarea></label>
+  <button id="w-save" class="btn primary wide">In _inbox ablegen</button>
+  <p id="w-msg" class="meta" role="status"></p>
+  <div id="outbox"></div>
+</section>
+
+<section id="settings" class="view" hidden></section>
+
+<article id="note" class="view" hidden></article>
+
+<div id="sync" role="status" hidden></div>
+<nav id="nav" hidden>
+  <a href="#/search">Suche</a><a href="#/tags">Tags</a><a href="#/write">Notiz</a><a href="#/settings">Abgleich</a>
+</nav>
+<script src="lib.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
